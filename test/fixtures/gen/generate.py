@@ -117,15 +117,18 @@ def _Explode(doc, msp):
     """Replace every INSERT with copies of the block's entities, placed in modelspace.
 
     This removes blocks from the drawing entirely, which is what makes the result an independent
-    check on DxfScene's block handling rather than another route through it.
+    check on DxfScene's block handling rather than another route through it. Exploding an INSERT
+    whose block holds another one leaves that one in modelspace, hence the repetition. ezdxf
+    explodes a MINSERT into one copy per grid cell.
     """
-    for insert in list(msp.query("INSERT")):
-        insert.explode()
+    while inserts := list(msp.query("INSERT")):
+        for insert in inserts:
+            insert.explode()
 
 
 # Fixtures whose geometry arrives through an INSERT, and can therefore also be produced with no
 # blocks at all.
-_EXPLODABLE = ("block-flattened", "block-instanced", "ocs-insert")
+_EXPLODABLE = ("block-flattened", "block-instanced", "minsert", "minsert-instanced", "ocs-insert")
 
 
 # --------------------------------------------------------------------------------------------
@@ -583,6 +586,57 @@ def _BlockRecursive(doc, msp):
     blocks["E"].add_blockref("E", (0, 0))
     msp.add_blockref("A", (0, 0))
     msp.add_blockref("E", (20, 0))
+
+
+def _AddMInsert(layout, name, insert, columns, rows, column_spacing, row_spacing,
+                dxfattribs=None):
+    """An INSERT repeating its block over a grid -- a MINSERT, which is an INSERT with group codes
+    70/71 (column and row counts) and 44/45 (spacings)."""
+    ref = layout.add_blockref(name, insert, dxfattribs=dxfattribs)
+    ref.grid(size=(rows, columns), spacing=(row_spacing, column_spacing))
+    return ref
+
+
+@Fixture("minsert")
+def _MInsert(doc, msp):
+    """MINSERT grids of a small block, flattened into ordinary batches (#184).
+
+    The grid offset is in the block reference's own axes: rotated with it, never scaled, and in its
+    OCS. A zero spacing puts every cell along that axis in the same spot, and ezdxf's
+    multi_insert() draws such a cell once, not once per count. The block is an asymmetric triangle
+    so that rotation and mirroring show.
+
+      (0, 0)     3 columns x 2 rows, spacing 5 x 4
+      (30, 0)    2 x 2, spacing 5 x 3, rotated 90 and scaled 2: cells at (30 - 3r, 5c)
+      (0, 20)    4 columns at spacing 0, 2 rows at 3: two cells, not eight
+      (-20, 0)   extrusion (0, 0, -1), 2 columns at 5: the grid runs to -X in WCS
+      ROW        a block holding a 3-column MINSERT, inserted twice, for the nested path
+    """
+    cell = doc.blocks.new(name="CELL")
+    cell.add_lwpolyline([(0, 0), (2, 0), (0, 1)], close=True, dxfattribs={"color": 1})
+    _AddMInsert(msp, "CELL", (0, 0), 3, 2, 5, 4)
+    _AddMInsert(msp, "CELL", (30, 0), 2, 2, 5, 3,
+                dxfattribs={"rotation": 90, "xscale": 2, "yscale": 2})
+    _AddMInsert(msp, "CELL", (0, 20), 4, 2, 0, 3)
+    _AddMInsert(msp, "CELL", (20, 0), 2, 1, 5, 0, dxfattribs={"extrusion": (0, 0, -1)})
+    row = doc.blocks.new(name="ROW")
+    _AddMInsert(row, "CELL", (0, 0), 3, 1, 3, 0)
+    msp.add_blockref("ROW", (0, 40), dxfattribs={"color": 3})
+    msp.add_blockref("ROW", (0, 50), dxfattribs={"color": 3})
+
+
+@Fixture("minsert-instanced")
+def _MInsertInstanced(doc, msp):
+    """A MINSERT whose grid alone pushes its block over the flattening threshold.
+
+    One reference, but 16 instances: 16 x 65 vertices is above the 1024 of Block.SetFlatten(), so
+    the block must be instanced. Counting the reference once instead would flatten it as a block
+    used once -- same geometry, but the batch list shows the difference.
+    """
+    points = [(i / 4, i % 2) for i in range(65)]
+    block = doc.blocks.new(name="ZIGZAG")
+    block.add_lwpolyline(points, close=False, dxfattribs={"color": 1})
+    _AddMInsert(msp, "ZIGZAG", (-40, -10), 4, 4, 20, 5)
 
 
 # The generated test font covers A, B, I and space only, so fixture text is spelled from those --

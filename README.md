@@ -70,7 +70,6 @@ time. Most significant reason for missing implementation is lack of correspondin
  * Smoothed polyline (curve-fit/spline-fit addition vertices).
  * Some features in hatching implementation: outer hatching style, solid/gradient infill, MPolygon
    support, double lines, boundaries defined by external entities.
- * Block instancing in a grid. Grid attributes are ignored now.
  * Dimensions-specific features and styles (text positioning tuning, limits and tolerances).
    Dimensions types other than linear ones. Of the arrowhead blocks a dimension style may name
    (`DIMBLK`, `DIMBLK1`, `DIMBLK2`), only ticks, oblique strokes and "none" are drawn; any other

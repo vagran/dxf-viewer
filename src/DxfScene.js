@@ -32,6 +32,10 @@ const MAX_HATCH_LINES = 20000
  * out-of-memory issues on bad files.
  */
 const MAX_HATCH_SEGMENTS = 20000
+/** Limit the number of cells in a MINSERT grid, to mitigate out-of-memory issues on bad files. A
+ * group 70 or 71 count can reach 32767, so a grid can otherwise ask for a billion instances.
+ */
+const MAX_INSERT_GRID_CELLS = 100000
 
 
 /** Default values for system variables. Entry may be either value or function to call for obtaining
@@ -77,6 +81,49 @@ function CheckFinitePoint(v, what) {
     if (!Number.isFinite(v?.x) || !Number.isFinite(v?.y)) {
         throw new Error(`Non-finite ${what} (${v?.x}, ${v?.y})`)
     }
+}
+
+/** Size of the grid a MINSERT repeats its block over. A plain INSERT is a grid of one cell.
+ *
+ * A zero spacing puts every cell along its axis on the same spot, so that axis collapses to a
+ * single cell rather than drawing the block several times over itself.
+ *
+ * @param {object} entity Raw DXF INSERT entity.
+ * @returns {{columns: number, rows: number}}
+ */
+function GetInsertGridSize(entity) {
+    function Count(n, spacing) {
+        return Number.isInteger(n) && n > 1 && (spacing ?? 0) !== 0 ? n : 1
+    }
+    return {
+        columns: Count(entity.columnCount, entity.columnSpacing),
+        rows: Count(entity.rowCount, entity.rowSpacing)
+    }
+}
+
+/** Cells of the grid a MINSERT repeats its block over, as offsets from the insertion point along
+ * the block reference's own axes: before its rotation is applied, and never scaled.
+ *
+ * @param {object} entity Raw DXF INSERT entity.
+ * @returns {Array<{x: number, y: number}>} One offset per cell, the first one zero.
+ * @throws {Error} When the grid has more than MAX_INSERT_GRID_CELLS cells.
+ */
+function GetInsertGridOffsets(entity) {
+    const {columns, rows} = GetInsertGridSize(entity)
+    if (columns * rows > MAX_INSERT_GRID_CELLS) {
+        throw new Error(`MINSERT grid of ${columns} x ${rows} cells exceeds the limit of ` +
+                        `${MAX_INSERT_GRID_CELLS}`)
+    }
+    const offsets = []
+    for (let row = 0; row < rows; row++) {
+        for (let column = 0; column < columns; column++) {
+            offsets.push({
+                x: column * (entity.columnSpacing ?? 0),
+                y: row * (entity.rowSpacing ?? 0)
+            })
+        }
+    }
+    return offsets
 }
 
 /** @param {Array<{x: number, y: number}>} vertices
@@ -795,6 +842,9 @@ export class DxfScene {
         const color = this._GetEntityColor(insertEntity ?? entity, blockCtx)
 
         //XXX lookup font style attributes
+        /* XXX An ATTRIB of a MINSERT is drawn once, at its own position, not once per grid cell
+         * as ezdxf's multi_insert() repeats it. Which of the two AutoCAD does is unconfirmed.
+         */
 
         yield* this.textRenderer.Render({
             text: ParseSpecialChars(entity.text),
@@ -1793,10 +1843,16 @@ export class DxfScene {
                 console.warn("Unresolved nested block reference: " + entity.name)
                 return
             }
-            const nestedCtx = blockCtx.NestedBlockContext(block, entity)
+            /* All cells are resolved before any is processed, so a malformed one skips the whole
+             * insert rather than leaving part of the grid behind.
+             */
+            const nestedContexts = GetInsertGridOffsets(entity).map(
+                offset => blockCtx.NestedBlockContext(block, entity, offset))
             if (block.data.entities) {
-                for (const entity of block.data.entities) {
-                    this._ProcessDxfEntity(entity, nestedCtx)
+                for (const nestedCtx of nestedContexts) {
+                    for (const entity of block.data.entities) {
+                        this._ProcessDxfEntity(entity, nestedCtx)
+                    }
                 }
             }
             return
@@ -1814,26 +1870,33 @@ export class DxfScene {
         const layer = this._GetEntityLayer(entity, null)
         const color = this._GetEntityColor(entity, null)
         const lineType = this._GetLineType(entity, null, null)
-        const transform = block.InstantiationContext().GetInsertionTransform(entity)
+        /* One transform per MINSERT grid cell, all of them computed before anything is written,
+         * since this is the part which throws on a malformed entity.
+         */
+        const ctx = block.InstantiationContext()
+        const transforms = GetInsertGridOffsets(entity).map(
+            offset => ctx.GetInsertionTransform(entity, offset))
 
-        /* Update bounding box and origin with transformed block bounds corner points. */
         const bounds = block.bounds
-        this._UpdateBounds(new Vector2(bounds.minX, bounds.minY).applyMatrix3(transform))
-        this._UpdateBounds(new Vector2(bounds.maxX, bounds.maxY).applyMatrix3(transform))
-        this._UpdateBounds(new Vector2(bounds.minX, bounds.maxY).applyMatrix3(transform))
-        this._UpdateBounds(new Vector2(bounds.maxX, bounds.minY).applyMatrix3(transform))
+        for (const transform of transforms) {
+            /* Update bounding box and origin with transformed block bounds corner points. */
+            this._UpdateBounds(new Vector2(bounds.minX, bounds.minY).applyMatrix3(transform))
+            this._UpdateBounds(new Vector2(bounds.maxX, bounds.maxY).applyMatrix3(transform))
+            this._UpdateBounds(new Vector2(bounds.minX, bounds.maxY).applyMatrix3(transform))
+            this._UpdateBounds(new Vector2(bounds.maxX, bounds.minY).applyMatrix3(transform))
 
-        MatrixTranslate(transform, -this.origin.x, -this.origin.y)
-        //XXX grid instancing not supported yet
-        if (block.flatten) {
-            for (const batch of block.batches) {
-                this._FlattenBatch(batch, layer, color, lineType, transform)
+            MatrixTranslate(transform, -this.origin.x, -this.origin.y)
+            if (block.flatten) {
+                for (const batch of block.batches) {
+                    this._FlattenBatch(batch, layer, color, lineType, transform)
+                }
+            } else {
+                const key = new BatchingKey(layer, entity.name,
+                                            BatchingKey.GeometryType.BLOCK_INSTANCE, color,
+                                            lineType)
+                const batch = this._GetBatch(key)
+                batch.PushInstanceTransform(transform)
             }
-        } else {
-            const key = new BatchingKey(layer, entity.name, BatchingKey.GeometryType.BLOCK_INSTANCE,
-                                        color, lineType)
-            const batch = this._GetBatch(key)
-            batch.PushInstanceTransform(transform)
         }
     }
 
@@ -2789,9 +2852,17 @@ class Block {
         return this.offset !== null
     }
 
-    /** @param {{}} entity May be either INSERT or DIMENSION. */
+    /** Counts the instances one reference creates, which a MINSERT grid multiplies.
+     *
+     * @param {{}} entity May be either INSERT or DIMENSION.
+     */
     RegisterInsert(entity) {
-        this.useCount++
+        const {columns, rows} = GetInsertGridSize(entity)
+        const count = columns * rows
+        /* A grid over the limit is skipped when processed, so it creates no instances. */
+        if (count <= MAX_INSERT_GRID_CELLS) {
+            this.useCount += count
+        }
     }
 
     RegisterNestedUse(usedByBlock) {
@@ -2889,20 +2960,29 @@ class BlockContext {
     /**
      * Get transform for block instance.
      * @param {object} entity Raw DXF INSERT entity.
+     * @param {?{x: number, y: number}} cellOffset Offset of a MINSERT grid cell, as
+     *  GetInsertGridOffsets() gives it. It is rotated with the block but not scaled, and is in the
+     *  OCS of the insert, like the insertion point it is added to.
      * @returns {Matrix3} Transform matrix for block instance to apply to the block definition.
      * @throws {Error} When the transform comes out non-finite.
      */
-    GetInsertionTransform(entity) {
+    GetInsertionTransform(entity, cellOffset = null) {
         CheckFinitePoint(this.origin, "block base point")
         CheckFinitePoint(entity.position, "insertion point")
         const mInsert = new Matrix3().makeTranslation(-this.origin.x, -this.origin.y)
         const yScale = entity.yScale || 1
         const xScale = entity.xScale || 1
-        const rotation = -(entity.rotation || 0) * Math.PI / 180
+        const angle = (entity.rotation || 0) * Math.PI / 180
         let x = entity.position.x
-        const y = entity.position.y
+        let y = entity.position.y
+        if (cellOffset) {
+            const cos = Math.cos(angle)
+            const sin = Math.sin(angle)
+            x += cellOffset.x * cos - cellOffset.y * sin
+            y += cellOffset.x * sin + cellOffset.y * cos
+        }
         MatrixScale(mInsert, xScale, yScale)
-        MatrixRotateCW(mInsert, rotation)
+        MatrixRotateCW(mInsert, -angle)
         MatrixTranslate(mInsert, x, y)
         /* XXX Exact only while the block content is flat at z = 0 of the block: a tilted insert
          * also maps block-local Z into WCS X and Y, and that Z is dropped when the block
@@ -2932,12 +3012,14 @@ class BlockContext {
      * Create context for nested block.
      * @param {Block} block Nested block.
      * @param {object} entity Raw DXF INSERT entity.
+     * @param {?{x: number, y: number}} cellOffset Offset of the MINSERT grid cell, see
+     *  GetInsertionTransform().
      * @returns {BlockContext} Context to use for nested block entities.
      */
-    NestedBlockContext(block, entity) {
+    NestedBlockContext(block, entity, cellOffset = null) {
         block.RegisterNestedUse(this.block)
         const nestedCtx = new BlockContext(block, BlockContext.Type.NESTED_DEFINITION)
-        const nestedTransform = nestedCtx.GetInsertionTransform(entity)
+        const nestedTransform = nestedCtx.GetInsertionTransform(entity, cellOffset)
         const ctx = new BlockContext(this.block, BlockContext.Type.NESTED_DEFINITION)
         ctx.transform = new Matrix3().multiplyMatrices(this.transform, nestedTransform)
         ctx.blockPath = this.blockPath.concat(block.data.name)

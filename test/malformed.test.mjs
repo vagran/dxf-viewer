@@ -104,6 +104,13 @@ const CASES = [
     ["LINE with a NaN coordinate, first in a block", {block: "0 LINE 8 0 10 nan 20 0 11 1 21 1"}],
     ["ELLIPSE with no major axis in a block", {block: "0 ELLIPSE 8 0 10 0 20 0 40 0.5"}],
     ["nested INSERT with no position", {block: "0 INSERT 8 0 2 C"}],
+    /* A MINSERT grid is resolved whole before any cell is written, so one bad cell drops it all. */
+    ["MINSERT with an infinite column spacing", {
+        entities: "0 INSERT 8 0 2 B 10 0 20 0 70 3 44 1e999"}],
+    ["nested MINSERT with an infinite row spacing", {
+        block: "0 INSERT 8 0 2 C 10 0 20 0 71 2 45 1e999"}],
+    ["MINSERT with too many cells", {
+        entities: "0 INSERT 8 0 2 B 10 0 20 0 70 1000 71 1000 44 1 45 1"}, "exceeds the limit"],
     /* #178: a knot vector of the wrong length, as LibreDWG's dwg2dxf writes when the DWG record
      * has one. Degree 3 with four control points needs eight knots; these carry five. */
     ["SPLINE with too few knots", {entities: `
