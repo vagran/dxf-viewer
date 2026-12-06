@@ -1,0 +1,10 @@
+origin (0, 0)
+bounds (0, 0) (80, 25)
+hasMissingChars no
+layers 2
+  "0" color=ffffff
+  "Defpoints" color=ffffff
+batches 1
+  INDEXED_LINES layer="0" block=- color=0000ff lineType=0 chunks=1 vertices=42 indices=40
+primitives 1
+  POLYLINE layer="0" color=0000ff (0, 0) (5.71, 10.28) (10.88, 17.44) (15.57, 21.96) (19.84, 24.32) (23.75, 25) (27.36, 24.48) (30.73, 23.24) (33.92, 21.76) (36.99, 20.52) (40, 20) (43.01, 20.52) (46.08, 21.76) (49.27, 23.24) (52.64, 24.48) (56.25, 25) (60.16, 24.32) (64.43, 21.96) (69.12, 17.44) (74.29, 10.28) (80, 0)

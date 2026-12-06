@@ -42,7 +42,8 @@ In VS Code the same things are tasks: `test` (bound to *Tasks: Run Test Task*),
   one rule and replaces none of it: the compiler accepts either tag order, accepts a `@param` with
   no type, and uses its own type grammar rather than jsdoc's.
 - **`unit/`** — one file per area, over the modules that are pure functions: `math` (Matrix2 and
-  the segment intersection helpers), `buffer` (DynamicBuffer), `batching-key` (the comparator, and
+  the segment intersection helpers), `spline` (B-spline evaluation, and fit points converted to
+  control points, against ezdxf's numbers), `buffer` (DynamicBuffer), `batching-key` (the comparator, and
   the prefix-contiguity that batch lookup depends on), `text-format` (the `%%`-code substitution
   and the MTEXT inline format parser), `pattern` (`.pat` parsing and the name registry), `hatch`
   (`ClipLine`) and `font` (the generated test font's glyph geometry). No fixtures and no DXF: these

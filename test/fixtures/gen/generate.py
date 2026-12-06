@@ -214,6 +214,25 @@ def _CircleArc(doc, msp):
     msp.add_arc((30, 0), radius=10, start_angle=0, end_angle=90, dxfattribs={"color": 3})
 
 
+@Fixture("spline")
+def _Spline(doc, msp):
+    """SPLINE given by control points and an open uniform knot vector, the form read as stored."""
+    msp.add_open_spline([(0, 0), (20, 40), (40, 0), (60, 40), (80, 0)],
+                        dxfattribs={"color": 5})
+
+
+@Fixture("spline-fit-points")
+def _SplineFitPoints(doc, msp):
+    """SPLINEs given by fit points alone, with no control points or knots, which the viewer has to
+    interpolate. The same four points twice: without end tangents, so the curve ends with zero
+    curvature, and with tangents (12, 13), as AutoCAD writes them. Issue #183.
+    """
+    fitPoints = [(0, 0), (30, 40), (60, -10), (90, 30)]
+    msp.add_spline(fitPoints, dxfattribs={"color": 1})
+    msp.add_spline([(x, y - 60) for x, y in fitPoints],
+                   dxfattribs={"color": 3, "start_tangent": (1, 0, 0), "end_tangent": (0, 1, 0)})
+
+
 @Fixture("points")
 def _Points(doc, msp):
     """POINT entities, with $PDMODE left at 0 so they stay plain dots rather than shapes."""

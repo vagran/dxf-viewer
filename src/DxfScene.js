@@ -3,6 +3,7 @@ import {BatchingKey} from "./BatchingKey.js"
 import {Matrix3, Vector2, Vector3} from "three"
 import {MatrixRotateCW, MatrixScale, MatrixTranslate} from "./math/utils.js"
 import {OcsBasis, OcsToWcsMatrix, WcsToOcs} from "./math/Ocs.js"
+import {FitPointsToBSpline, InterpolateBSpline} from "./math/Spline.js"
 import {TextRenderer, ParseSpecialChars, HAlign, VAlign} from "./TextRenderer.js"
 import {DefaultTextOptions} from "./TextRendererOptions.js"
 import {RBTree} from "./RBTree.js"
@@ -1700,10 +1701,10 @@ export class DxfScene {
                     case 4:
                         /* Spline. */
                         if (!edge.controlPoints) {
-                            //XXX a spline given by fit points has no control points to interpolate,
-                            //and converting one form to the other is the same unsolved gap as for
-                            //SPLINE entities. Skipping the edge leaves the loop open, which is what
-                            //dropping the whole path used to do.
+                            //XXX an edge given by fit points is not converted the way a SPLINE
+                            //entity is by FitPointsToBSpline(), for want of a drawing that has one.
+                            //Skipping the edge leaves the loop open, which is what dropping the
+                            //whole path used to do.
                             console.warn("Hatch boundary spline edge without control points")
                             break
                         }
@@ -1711,9 +1712,8 @@ export class DxfScene {
                         const subdivisions = controlPoints.length * SPLINE_SUBDIVISION
                         const step = 1 / subdivisions
                         for (let i = 0; i <= subdivisions; i++) {
-                            const pt = this._InterpolateSpline(i * step, edge.degreeOfSplineCurve,
-                                                               controlPoints,
-                                                               edge.knotValues)
+                            const pt = InterpolateBSpline(i * step, edge.degreeOfSplineCurve,
+                                                          controlPoints, edge.knotValues)
                             vertices.push(new Vector2(pt[0], pt[1]))
                         }
                         break
@@ -2189,117 +2189,29 @@ export class DxfScene {
         const color = this._GetEntityColor(entity, blockCtx)
         const layer = this._GetEntityLayer(entity, blockCtx)
         const lineType = this._GetLineType(entity, null, blockCtx)
-        if (!entity.controlPoints) {
-            //XXX knots or fit points not supported yet
-            return
+        let degree, controlPoints, knots
+        if (entity.controlPoints) {
+            degree = entity.degreeOfSplineCurve
+            controlPoints = entity.controlPoints.map(p => [p.x, p.y])
+            knots = entity.knotValues
+        } else {
+            //XXX the closed flag of a spline given by fit points is ignored: AutoCAD makes it
+            //periodic, and no drawing at hand has one to check the result against.
+            const spline = FitPointsToBSpline(entity.fitPoints, entity.startTangent,
+                                              entity.endTangent)
+            if (!spline) {
+                return
+            }
+            ({degree, controlPoints, knots} = spline)
         }
-        const controlPoints = entity.controlPoints.map(p => [p.x, p.y])
         const vertices = []
         const subdivisions = controlPoints.length * SPLINE_SUBDIVISION
         const step = 1 / subdivisions
         for (let i = 0; i <= subdivisions; i++) {
-            const pt = this._InterpolateSpline(i * step, entity.degreeOfSplineCurve, controlPoints,
-                                               entity.knotValues)
+            const pt = InterpolateBSpline(i * step, degree, controlPoints, knots)
             vertices.push({x: pt[0], y: pt[1]})
         }
         yield new Entity({type: Entity.Type.POLYLINE, vertices, layer, color, lineType})
-    }
-
-    /** Get a point on a B-spline.
-     * https://github.com/thibauts/b-spline
-     * @param {number} t Point position on spline, [0..1].
-     * @param {number} degree B-spline degree.
-     * @param {number[][]} points Control points. Each point should have the same dimension which
-     *  defines dimension of the result.
-     * @param {?number[]} knots Knot vector. Should have size `points.length + degree + 1`. Default
-     *  is uniform spline.
-     * @param {?number} weights Optional weights vector.
-     * @returns {number[]} Resulting point on the specified position.
-     */
-    _InterpolateSpline(t, degree, points, knots = null, weights = null) {
-        let i, j, s, l             // function-scoped iteration variables
-        const n = points.length    // points count
-        const d = points[0].length // point dimensionality
-
-        if (degree < 1) {
-            throw new Error("Degree must be at least 1 (linear)")
-        }
-        if (degree > (n - 1)) {
-            throw new Error("Degree must be less than or equal to point count - 1")
-        }
-
-        if (!weights) {
-            // build weight vector of length [n]
-            weights = []
-            for (i = 0; i < n; i++) {
-                weights[i] = 1
-            }
-        }
-
-        if (!knots) {
-            // build knot vector of length [n + degree + 1]
-            knots = []
-            for (i = 0; i < n + degree + 1; i++) {
-                knots[i] = i
-            }
-        } else {
-            if (knots.length !== n + degree + 1) {
-                throw new Error("Bad knot vector length")
-            }
-        }
-
-        const domain = [
-            degree,
-            knots.length - 1 - degree
-        ]
-
-        // remap t to the domain where the spline is defined
-        const low  = knots[domain[0]]
-        const high = knots[domain[1]]
-        t = t * (high - low) + low
-
-        if (t < low) {
-            t = low
-        } else if (t > high) {
-            t = high
-        }
-
-        // find s (the spline segment) for the [t] value provided
-        for (s = domain[0]; s < domain[1]; s++) {
-            if (t >= knots[s] && t <= knots[s + 1]) {
-                break
-            }
-        }
-
-        // convert points to homogeneous coordinates
-        const v = []
-        for (i = 0; i < n; i++) {
-            v[i] = []
-            for (j = 0; j < d; j++) {
-                v[i][j] = points[i][j] * weights[i]
-            }
-            v[i][d] = weights[i]
-        }
-
-        // l (level) goes from 1 to the curve degree + 1
-        let alpha
-        for (l = 1; l <= degree + 1; l++) {
-            // build level l of the pyramid
-            for (i = s; i > s - degree - 1 + l; i--) {
-                alpha = (t - knots[i]) / (knots[i + degree + 1 - l] - knots[i])
-                // interpolate each component
-                for (j = 0; j < d + 1; j++) {
-                    v[i][j] = (1 - alpha) * v[i - 1][j] + alpha * v[i][j]
-                }
-            }
-        }
-
-        // convert back to cartesian and return
-        const result = []
-        for (i = 0; i < d; i++) {
-            result[i] = v[s][i] / v[s][d]
-        }
-        return result
     }
 
     /**
