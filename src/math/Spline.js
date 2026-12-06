@@ -1,5 +1,5 @@
-/* B-spline evaluation, and the conversion of a spline given by fit points into one given by control
- * points.
+/* B-spline evaluation and tessellation, and the conversion of a spline given by fit points into
+ * one given by control points.
  */
 
 /** Degree of every spline given by fit points, whatever its group 71 says. */
@@ -10,102 +10,199 @@ const FIT_POINTS_DEGREE = 3
  */
 const FIT_POINTS_COINCIDENCE = 1e-12
 
+/** Points per knot span at which the tangent is sampled to measure how far the span turns. */
+const SPAN_SAMPLES = 8
 
-/** Get a point on a B-spline.
- * https://github.com/thibauts/b-spline
- * @param {number} t Point position on spline, [0..1].
- * @param {number} degree B-spline degree.
- * @param {number[][]} points Control points. Each point should have the same dimension which
- *  defines dimension of the result.
- * @param {?number[]} knots Knot vector. Should have size `points.length + degree + 1`. Default
- *  is uniform spline.
- * @param {?number[]} weights Optional weights vector.
- * @returns {number[]} Resulting point on the specified position.
+/** Distance, as a fraction of the whole curve's control polygon, the curve has to move before its
+ * turning is measured again. Below it nothing is visible in float32 vertices, and at survey
+ * coordinates the direction is not even computable: knots written as 0.0625, 0.0625, 0.0625,
+ * 0.06250001 make a span 1e-10 long at 4e5, whose tangent is rounding noise reading as up to 180
+ * degrees per sample, and which would otherwise be subdivided a dozen times over.
  */
-export function InterpolateBSpline(t, degree, points, knots = null, weights = null) {
-    let i, j, s, l             // function-scoped iteration variables
-    const n = points.length    // points count
-    const d = points[0].length // point dimensionality
+const NEGLIGIBLE_SPAN = 1e-6
 
+
+/** Tessellate a B-spline into a polyline, by the same criterion arcs are tessellated with: no
+ * segment turns through more than `tessellationAngle`. Vertices therefore gather where the curve
+ * bends, and a straight run is one segment however long it is.
+ *
+ * Each knot span is measured separately and its ends are always vertices, so a corner at a knot
+ * (a degree 1 spline, or a knot of full multiplicity) is kept exactly. Within a span the tangent
+ * direction is sampled at `SPAN_SAMPLES` points, its turning is accumulated, and the span gets
+ * `ceil(turning / tessellationAngle)` segments, placed at equal steps of turning rather than of
+ * the parameter. Turning is measured in the XY plane, which is what is drawn.
+ *
+ * //XXX weights are not applied: the parser does not read group 41, so a rational spline is drawn
+ * as its non-rational counterpart.
+ *
+ * @param {number} degree B-spline degree.
+ * @param {number[][]} points Control points, all of the same dimension, which is also the
+ *  dimension of the result. At least two components.
+ * @param {?number[]} knots Knot vector of `points.length + degree + 1` values. A uniform one when
+ *  absent.
+ * @param {number} tessellationAngle Largest turn of a segment, in radians.
+ * @returns {number[][]} Polyline vertices, from the start of the curve to its end.
+ */
+export function TessellateBSpline(degree, points, knots, tessellationAngle) {
+    const n = points.length
     if (degree < 1) {
         throw new Error("Degree must be at least 1 (linear)")
     }
-    if (degree > (n - 1)) {
+    if (degree > n - 1) {
         throw new Error("Degree must be less than or equal to point count - 1")
     }
-
-    if (!weights) {
-        // build weight vector of length [n]
-        weights = []
-        for (i = 0; i < n; i++) {
-            weights[i] = 1
-        }
-    }
-
     if (!knots) {
-        // build knot vector of length [n + degree + 1]
         knots = []
-        for (i = 0; i < n + degree + 1; i++) {
-            knots[i] = i
+        for (let i = 0; i < n + degree + 1; i++) {
+            knots.push(i)
         }
-    } else {
-        if (knots.length !== n + degree + 1) {
-            throw new Error("Bad knot vector length")
-        }
+    } else if (knots.length !== n + degree + 1) {
+        throw new Error("Bad knot vector length")
+    }
+    if (!(tessellationAngle > 0)) {
+        throw new Error("Tessellation angle must be positive")
     }
 
-    const domain = [
-        degree,
-        knots.length - 1 - degree
-    ]
-
-    // remap t to the domain where the spline is defined
-    const low  = knots[domain[0]]
-    const high = knots[domain[1]]
-    t = t * (high - low) + low
-
-    if (t < low) {
-        t = low
-    } else if (t > high) {
-        t = high
+    let curveLength = 0
+    for (let i = 1; i < n; i++) {
+        curveLength += Math.hypot(points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1])
     }
+    const negligibleLength = curveLength * NEGLIGIBLE_SPAN
 
-    // find s (the spline segment) for the [t] value provided
-    for (s = domain[0]; s < domain[1]; s++) {
-        if (t >= knots[s] && t <= knots[s + 1]) {
-            break
-        }
-    }
-
-    // convert points to homogeneous coordinates
-    const v = []
-    for (i = 0; i < n; i++) {
-        v[i] = []
-        for (j = 0; j < d; j++) {
-            v[i][j] = points[i][j] * weights[i]
-        }
-        v[i][d] = weights[i]
-    }
-
-    // l (level) goes from 1 to the curve degree + 1
-    let alpha
-    for (l = 1; l <= degree + 1; l++) {
-        // build level l of the pyramid
-        for (i = s; i > s - degree - 1 + l; i--) {
-            alpha = (t - knots[i]) / (knots[i + degree + 1 - l] - knots[i])
-            // interpolate each component
-            for (j = 0; j < d + 1; j++) {
-                v[i][j] = (1 - alpha) * v[i - 1][j] + alpha * v[i][j]
-            }
-        }
-    }
-
-    // convert back to cartesian and return
     const result = []
-    for (i = 0; i < d; i++) {
-        result[i] = v[s][i] / v[s][d]
+    const evaluator = new DeBoorEvaluator(degree, points, knots)
+    const params = new Float64Array(SPAN_SAMPLES + 1)
+    const turning = new Float64Array(SPAN_SAMPLES + 1)
+    for (let span = degree; span < n; span++) {
+        const a = knots[span]
+        const b = knots[span + 1]
+        if (!(b > a)) {
+            continue
+        }
+        /* The tangent the turning is measured from, and where the curve was when it was taken.
+         * A sample is measured only once the curve has moved a visible distance from there:
+         * where it barely moves its direction is rounding noise, and a corner too small to see
+         * then counts as one turn rather than as noise at every sample within it.
+         */
+        let refTx = 0, refTy = 0, refX = 0, refY = 0, hasRef = false
+        let end = null
+        for (let i = 0; i <= SPAN_SAMPLES; i++) {
+            const u = a + (b - a) * i / SPAN_SAMPLES
+            params[i] = u
+            evaluator.Evaluate(span, u)
+            if (i === 0 && result.length === 0) {
+                result.push(evaluator.Point())
+            } else if (i === SPAN_SAMPLES) {
+                end = evaluator.Point()
+            }
+            const {x, y, tx, ty} = evaluator
+            let turn = 0
+            if ((tx !== 0 || ty !== 0) &&
+                (!hasRef || Math.hypot(x - refX, y - refY) > negligibleLength)) {
+
+                if (hasRef) {
+                    turn = Math.abs(Math.atan2(refTx * ty - refTy * tx, refTx * tx + refTy * ty))
+                }
+                refTx = tx
+                refTy = ty
+                refX = x
+                refY = y
+                hasRef = true
+            }
+            turning[i] = i > 0 ? turning[i - 1] + turn : 0
+        }
+
+        const total = turning[SPAN_SAMPLES]
+        const numSegments = Math.max(1, Math.ceil(total / tessellationAngle))
+        let i = 0
+        for (let k = 1; k < numSegments; k++) {
+            const target = total * k / numSegments
+            while (turning[i + 1] < target) {
+                i++
+            }
+            const f = (target - turning[i]) / (turning[i + 1] - turning[i])
+            evaluator.Evaluate(span, params[i] + (params[i + 1] - params[i]) * f)
+            result.push(evaluator.Point())
+        }
+        result.push(end)
     }
     return result
+}
+
+/** Evaluate a non-rational B-spline at a parameter value, in the knot vector's own units.
+ * @param {number} u Parameter value, clamped to the curve's domain.
+ * @param {number} degree B-spline degree.
+ * @param {number[][]} points Control points.
+ * @param {number[]} knots Knot vector of `points.length + degree + 1` values.
+ * @returns {number[]} The point on the curve.
+ */
+export function EvaluateBSpline(u, degree, points, knots) {
+    const n = points.length
+    u = Math.min(Math.max(u, knots[degree]), knots[n])
+    let span = degree
+    while (span < n - 1 && !(u < knots[span + 1])) {
+        span++
+    }
+    const evaluator = new DeBoorEvaluator(degree, points, knots)
+    evaluator.Evaluate(span, u)
+    return evaluator.Point()
+}
+
+/** De Boor's algorithm over the `degree + 1` control points that act on one knot span. It works
+ * in a buffer allocated once per curve, since a tessellation evaluates a few dozen points per span
+ * and a drawing may hold thousands of splines.
+ */
+class DeBoorEvaluator {
+    constructor(degree, points, knots) {
+        this.degree = degree
+        this.points = points
+        this.knots = knots
+        this.dim = points[0].length
+        this.d = new Float64Array((degree + 1) * this.dim)
+        /* XY of the last evaluated point, and of a vector along the first derivative there (zero
+         * where the derivative is).
+         */
+        this.x = 0
+        this.y = 0
+        this.tx = 0
+        this.ty = 0
+    }
+
+    /** Evaluate the curve at `u`, which `knots[span] <= u <= knots[span + 1]` must hold for. */
+    Evaluate(span, u) {
+        const {degree: p, points, knots, dim, d} = this
+        for (let j = 0; j <= p; j++) {
+            const src = points[span - p + j]
+            for (let k = 0; k < dim; k++) {
+                d[j * dim + k] = src[k]
+            }
+        }
+        for (let r = 1; r <= p; r++) {
+            if (r === p) {
+                /* The last two points of the second to last level span the tangent:
+                 * C'(u) = p / (knots[span + 1] - knots[span]) * (d[p] - d[p - 1]).
+                 */
+                this.tx = d[p * dim] - d[(p - 1) * dim]
+                this.ty = d[p * dim + 1] - d[(p - 1) * dim + 1]
+            }
+            for (let j = p; j >= r; j--) {
+                const i = span - p + j
+                const alpha = (u - knots[i]) / (knots[i + p + 1 - r] - knots[i])
+                const o = j * dim
+                for (let k = 0; k < dim; k++) {
+                    d[o + k] = (1 - alpha) * d[o - dim + k] + alpha * d[o + k]
+                }
+            }
+        }
+        this.x = d[p * dim]
+        this.y = d[p * dim + 1]
+    }
+
+    /** @returns {number[]} The last evaluated point. */
+    Point() {
+        const o = this.degree * this.dim
+        return Array.from(this.d.subarray(o, o + this.dim))
+    }
 }
 
 /** Convert a spline given by fit points into the cubic B-spline passing through them, the way

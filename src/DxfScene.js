@@ -3,7 +3,7 @@ import {BatchingKey} from "./BatchingKey.js"
 import {Matrix3, Vector2, Vector3} from "three"
 import {MatrixRotateCW, MatrixScale, MatrixTranslate} from "./math/utils.js"
 import {OcsBasis, OcsToWcsMatrix, WcsToOcs} from "./math/Ocs.js"
-import {FitPointsToBSpline, InterpolateBSpline} from "./math/Spline.js"
+import {FitPointsToBSpline, TessellateBSpline} from "./math/Spline.js"
 import {TextRenderer, ParseSpecialChars, HAlign, VAlign} from "./TextRenderer.js"
 import {DefaultTextOptions} from "./TextRendererOptions.js"
 import {RBTree} from "./RBTree.js"
@@ -24,8 +24,6 @@ const POINT_CIRCLE_TESSELLATION_ANGLE = 15 * Math.PI / 180
 const POINT_SHAPE_BLOCK_NAME = "__point_shape"
 /** Flatten a block if its total vertices count in all instances is less than this value. */
 const BLOCK_FLATTENING_VERTICES_THRESHOLD = 1024
-/** Number of subdivisions per spline point. */
-const SPLINE_SUBDIVISION = 4
 /** Limit hatch lines number to some reasonable value to mitigate hanging and out-of-memory issues
  * on bad files.
  */
@@ -1709,11 +1707,10 @@ export class DxfScene {
                             break
                         }
                         const controlPoints = edge.controlPoints.map(p => [p.x, p.y])
-                        const subdivisions = controlPoints.length * SPLINE_SUBDIVISION
-                        const step = 1 / subdivisions
-                        for (let i = 0; i <= subdivisions; i++) {
-                            const pt = InterpolateBSpline(i * step, edge.degreeOfSplineCurve,
-                                                          controlPoints, edge.knotValues)
+                        const points = TessellateBSpline(edge.degreeOfSplineCurve, controlPoints,
+                                                         edge.knotValues,
+                                                         this.options.arcTessellationAngle)
+                        for (const pt of points) {
                             vertices.push(new Vector2(pt[0], pt[1]))
                         }
                         break
@@ -2204,13 +2201,9 @@ export class DxfScene {
             }
             ({degree, controlPoints, knots} = spline)
         }
-        const vertices = []
-        const subdivisions = controlPoints.length * SPLINE_SUBDIVISION
-        const step = 1 / subdivisions
-        for (let i = 0; i <= subdivisions; i++) {
-            const pt = InterpolateBSpline(i * step, degree, controlPoints, knots)
-            vertices.push({x: pt[0], y: pt[1]})
-        }
+        const vertices = TessellateBSpline(degree, controlPoints, knots,
+                                           this.options.arcTessellationAngle)
+            .map(pt => ({x: pt[0], y: pt[1]}))
         yield new Entity({type: Entity.Type.POLYLINE, vertices, layer, color, lineType})
     }
 
@@ -3270,7 +3263,8 @@ export const ColorCode = Object.freeze({
  * with. An option left out takes its value from here.
  */
 DxfScene.DefaultOptions = {
-    /** Target angle for each segment of tessellated arc, in radians.
+    /** Target angle for each segment of a tessellated arc, in radians. Splines are tessellated
+     * by the same angle: no segment turns through more than this.
      * @default 10 degrees
      */
     arcTessellationAngle: 10 / 180 * Math.PI,

@@ -644,7 +644,8 @@ with. An option left out takes its value from here.
 <a name="DxfSceneOptions.arcTessellationAngle"></a>
 
 ### DxfSceneOptions.arcTessellationAngle
-Target angle for each segment of tessellated arc, in radians.
+Target angle for each segment of a tessellated arc, in radians. Splines are tessellated
+by the same angle: no segment turns through more than this.
 
 **Kind**: static property of [<code>DxfSceneOptions</code>](#DxfSceneOptions)  
 **Default**: <code>10 degrees</code>  

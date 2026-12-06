@@ -1,5 +1,5 @@
-/** Spline math: B-spline evaluation, and the conversion of a SPLINE given by fit points alone into
- * control points and knots (#183).
+/** Spline math: B-spline evaluation and tessellation, and the conversion of a SPLINE given by fit
+ * points alone into control points and knots (#183).
  *
  * The reference values are ezdxf's `fit_points_to_cad_cv()`, which follows AutoCAD and BricsCAD;
  * the rest are properties any interpolating curve has to have, so they hold whoever is right
@@ -8,7 +8,7 @@
 import {test} from "node:test"
 import assert from "node:assert"
 
-import {FitPointsToBSpline, InterpolateBSpline} from "../../src/math/Spline.js"
+import {EvaluateBSpline, FitPointsToBSpline, TessellateBSpline} from "../../src/math/Spline.js"
 
 const P = (x, y, z = 0) => ({x, y, z})
 
@@ -23,8 +23,22 @@ function AssertPointsClose(actual, expected, tolerance, message) {
     }
 }
 
+/** Fit point splines have their knots over [0, 1], so `t` is also the knot value. */
 function Evaluate(spline, t) {
-    return InterpolateBSpline(t, spline.degree, spline.controlPoints, spline.knots)
+    return EvaluateBSpline(t, spline.degree, spline.controlPoints, spline.knots)
+}
+
+const DEG = Math.PI / 180
+
+/** @returns {number[]} The angle, in degrees, between each pair of consecutive segments. */
+function ChordTurns(points) {
+    const result = []
+    for (let i = 1; i < points.length - 1; i++) {
+        const ax = points[i][0] - points[i - 1][0], ay = points[i][1] - points[i - 1][1]
+        const bx = points[i + 1][0] - points[i][0], by = points[i + 1][1] - points[i][1]
+        result.push(Math.abs(Math.atan2(ax * by - ay * bx, ax * bx + ay * by)) / DEG)
+    }
+    return result
 }
 
 /** Deterministic pseudo-random sequence in [0, 1), so a failure reproduces. */
@@ -168,12 +182,89 @@ test("a zero end tangent counts as absent", () => {
     AssertPointsClose(zero.controlPoints, expected.controlPoints, 1e-12, "control points")
 })
 
-test("InterpolateBSpline clamps to the end control points on an open uniform knot vector", () => {
+test("EvaluateBSpline clamps to the end control points on an open uniform knot vector", () => {
     const points = [[0, 0], [20, 40], [40, 0], [60, 40], [80, 0]]
     const knots = [0, 0, 0, 0, 1, 2, 2, 2, 2]
-    AssertPointsClose([InterpolateBSpline(0, 3, points, knots),
-                       InterpolateBSpline(1, 3, points, knots)],
-                      [[0, 0], [80, 0]], 1e-12, "end points")
+    AssertPointsClose([EvaluateBSpline(0, 3, points, knots), EvaluateBSpline(2, 3, points, knots),
+                       EvaluateBSpline(-1, 3, points, knots), EvaluateBSpline(3, 3, points, knots)],
+                      [[0, 0], [80, 0], [0, 0], [80, 0]], 1e-12, "end points")
     /* Symmetric control polygon, symmetric knots: the middle of the curve is on the axis. */
-    assert.ok(Math.abs(InterpolateBSpline(0.5, 3, points, knots)[0] - 40) < 1e-12)
+    assert.ok(Math.abs(EvaluateBSpline(1, 3, points, knots)[0] - 40) < 1e-12)
+})
+
+test("tessellation spaces vertices by turning, like an arc", () => {
+    /* Seven fit points 30 degrees apart on a half circle: six spans turning about 30 degrees
+     * each, so three segments apiece at 10 degrees. The end spans turn slightly more than 30, so
+     * rounding up gives them a fourth, and their segments 7.5 degrees.
+     */
+    const R = 50
+    const fitPoints = []
+    for (let i = 0; i <= 6; i++) {
+        fitPoints.push(P(R * Math.cos(i * 30 * DEG), R * Math.sin(i * 30 * DEG)))
+    }
+    const spline = FitPointsToBSpline(fitPoints, P(0, 1), P(0, -1))
+    const points = TessellateBSpline(3, spline.controlPoints, spline.knots, 10 * DEG)
+    assert.strictEqual(points.length - 1, 20)
+    for (const turn of ChordTurns(points)) {
+        assert.ok(turn > 7 && turn < 10.5, `segments turn by ${turn} degrees`)
+    }
+    for (const [x, y] of points) {
+        assert.ok(Math.abs(Math.hypot(x, y) - R) < R * 1e-3, `(${x}, ${y}) is off the circle`)
+    }
+})
+
+test("tessellation puts the vertices where the curve bends", () => {
+    const spline = FitPointsToBSpline(ISSUE_FIT_POINTS)
+    const points = TessellateBSpline(3, spline.controlPoints, spline.knots, 10 * DEG)
+    AssertPointsClose([points[0], points.at(-1)], [[0, 0, 0], [90, 30, 0]], 1e-12, "end points")
+    /* The curve leaves the end points with zero curvature, so the first and last segments are
+     * the longest; each segment turns at most 10 degrees, so neighbours meet at about that.
+     */
+    const lengths = points.slice(1).map((p, i) => Math.hypot(p[0] - points[i][0],
+                                                             p[1] - points[i][1]))
+    assert.strictEqual(Math.max(...lengths), Math.max(lengths[0], lengths.at(-1)))
+    for (const turn of ChordTurns(points)) {
+        assert.ok(turn < 12, `segments turn by ${turn} degrees`)
+    }
+    /* Halving the angle about doubles the segment count. */
+    const finer = TessellateBSpline(3, spline.controlPoints, spline.knots, 5 * DEG)
+    const ratio = (finer.length - 1) / (points.length - 1)
+    assert.ok(ratio > 1.8 && ratio < 2.2, `ratio ${ratio}`)
+})
+
+test("tessellation draws a straight span as one segment", () => {
+    const points = TessellateBSpline(3, [[0, 0], [1, 1], [2, 2], [3, 3], [4, 4]],
+                                     [0, 0, 0, 0, 1, 2, 2, 2, 2], 10 * DEG)
+    assert.strictEqual(points.length, 3, "two spans, one segment each")
+    AssertPointsClose([points[0], points[2]], [[0, 0], [4, 4]], 1e-12, "end points")
+})
+
+test("tessellation keeps the corners at knots exactly", () => {
+    const linear = [[0, 0], [10, 0], [10, 10], [0, 10]]
+    AssertPointsClose(TessellateBSpline(1, linear, null, 10 * DEG), linear, 1e-12, "degree 1")
+
+    /* Two cubic Bezier pieces joined at (3, 0) by a knot of full multiplicity, with a corner. */
+    const points = TessellateBSpline(3, [[0, 0], [1, 2], [2, 2], [3, 0], [4, 2], [5, 2], [6, 0]],
+                                     [0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 2], 10 * DEG)
+    assert.ok(points.some(([x, y]) => x === 3 && y === 0), "the corner is a vertex")
+})
+
+test("tessellation ignores the direction of a span too small to see", () => {
+    /* A repeated control point at a triple knot, and a fourth knot 1e-8 past it, as a drawing in
+     * the corpus writes them: the span between is about 1e-10 long, and at survey coordinates its
+     * tangent is rounding noise. Counted as turning, it subdivides the speck some fifty times.
+     */
+    const shape = [[0, 0], [1, 3], [3, 4], [4, 2], [4, 2], [7, 1], [8, 3], [9, 5]]
+    const knots = [0, 0, 0, 0, 0.5, 0.5, 0.5, 0.5 + 1e-8, 1, 1, 1, 1]
+    const Count = (ox, oy) => TessellateBSpline(
+        3, shape.map(([x, y]) => [ox + x * 1e-3, oy + y * 1e-3]), knots, 10 * DEG).length - 1
+    assert.strictEqual(Count(381751, 2264980), Count(0, 0))
+})
+
+test("tessellation rejects what it cannot evaluate", () => {
+    const points = [[0, 0], [1, 1], [2, 0], [3, 1]]
+    assert.throws(() => TessellateBSpline(3, points, [0, 0, 0, 0, 1, 1, 1], 10 * DEG),
+                  /knot vector length/)
+    assert.throws(() => TessellateBSpline(4, points, null, 10 * DEG), /Degree/)
+    assert.throws(() => TessellateBSpline(3, points, null, 0), /angle/)
 })
